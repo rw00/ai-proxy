@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::proxy::{forward_request, json_error, AppState, ForwardParams};
+
+// Accommodate multimodal /v1/chat/completions payloads containing base64 images
+// (Axum's default 2 MiB limit rejects even a single ~1.5 MiB PNG once base64-encoded).
+const MAX_REQUEST_BODY_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
@@ -28,6 +32,7 @@ pub fn build_router(state: AppState) -> Router {
     let app = Router::new()
         .route("/health", get(health_handler))
         .merge(protected)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state.clone());
 
     if state.enforce_loopback_origin {
