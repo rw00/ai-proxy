@@ -689,3 +689,80 @@ async fn unified_openai_routing_and_security_middlewares() {
     assert_eq!(mv["key"], "cust-k1");
     assert_eq!(mv["model"], "mapped-model");
 }
+
+#[tokio::test]
+async fn body_limit_allows_multimodal_payloads_and_rejects_oversized() {
+    let mock_router = Router::new()
+        .fallback(any(|body: Bytes| async move {
+            (StatusCode::OK, axum::Json(json!({ "received_bytes": body.len() }))).into_response()
+        }))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024));
+    let upstream_base = spawn_mock_upstream(mock_router).await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("body_limit.db");
+
+    let mut raw = RawConfig {
+        server: ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            db_path: db_path.to_string_lossy().into(),
+            api_token: None,
+            default_provider: Some("gemini".into()),
+        },
+        routing: RoutingConfig::default(),
+        providers: Default::default(),
+    };
+    raw.providers.insert(
+        "gemini".into(),
+        ProviderConfig {
+            preset: ProviderPreset::Gemini,
+            base_url: Some(upstream_base),
+            keys: vec!["gem-k1".into()],
+            ..Default::default()
+        },
+    );
+
+    let app = build_app(raw, &db_path);
+
+    // >2 MiB payload (exceeds Axum's 2 MiB default, e.g. base64-encoded vision images)
+    // must be accepted and forwarded.
+    let large_body = serde_json::to_vec(&json!({
+        "model": "gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "x".repeat(2_500_000)}]
+    }))
+    .unwrap();
+    assert!(large_body.len() > 2 * 1024 * 1024);
+
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("host", "127.0.0.1:8081")
+                .header("content-type", "application/json")
+                .body(Body::from(large_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: Value = serde_json::from_slice(&read_body_bytes(ok_resp).await).unwrap();
+    assert_eq!(ok_json["received_bytes"], large_body.len());
+
+    // >50 MiB payload must still be rejected with 413 Payload Too Large.
+    let oversized = vec![b'a'; 50 * 1024 * 1024 + 1024];
+    let too_large = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header("host", "127.0.0.1:8081")
+                .header("content-type", "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
